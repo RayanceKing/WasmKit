@@ -56,7 +56,7 @@
             #if arch(x86_64) || arch(arm64)
                 // `.mprotect` here means the engine really uses it (it is downgraded to `.software`
                 // for token threading / ASan / unsupported platforms).
-                return engineConfiguration.memoryBoundsChecking == .mprotect && !isMemory64
+                return engineConfiguration.memoryBoundsChecking.usesGuardPages && !isMemory64
             #else
                 return false
             #endif

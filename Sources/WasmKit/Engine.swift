@@ -13,6 +13,7 @@ public final class Engine {
     /// The engine configuration.
     public let configuration: EngineConfiguration
     let interceptor: EngineInterceptor?
+    private let signalRegistration: ProcessSignalRegistration?
     let funcTypeInterner: Interner<FunctionType>
 
     /// The head slot of the `returnCrossInstance` handler under this engine's
@@ -41,22 +42,45 @@ public final class Engine {
     /// Create a new execution engine.
     ///
     /// - Parameters:
-    ///   - configuration: The engine configuration.
+    ///   - configuration: The engine configuration. Use the throwing
+    ///     initializer to handle invalid explicit guard-page policies.
     ///   - interceptor: An optional runtime interceptor to intercept execution of instructions.
-    public init(
+    public convenience init(
         configuration: EngineConfiguration = EngineConfiguration(),
         interceptor: EngineInterceptor? = nil
     ) {
+        do {
+            try self.init(validating: configuration, interceptor: interceptor)
+        } catch {
+            preconditionFailure("Invalid guard-page configuration: \(error)")
+        }
+    }
+
+    /// Creates an engine and reports invalid explicit guard-page configurations.
+    public init(
+        validating configuration: EngineConfiguration,
+        interceptor: EngineInterceptor? = nil
+    ) throws(ProcessSignalRegistration.RegistrationError) {
         var configuration = configuration
 
-        // If mprotect-based memory bounds checking is unavailable on the current platform,
-        // incompatible with AddressSanitizer, or explicitly requested with token threading,
-        // fall back to software bounds checking.
-        if WASMKIT_MPROTECT_BOUND_CHECKING == 0
-            || Engine.isAddressSanitizerEnabled
-            || (configuration.memoryBoundsChecking == .mprotect && configuration.threadingModel == .token)
-        {
-            configuration.memoryBoundsChecking = .software
+        let supportsGuardPages =
+            WASMKIT_MPROTECT_BOUND_CHECKING == 1
+            && !Engine.isAddressSanitizerEnabled && configuration.threadingModel == .direct
+        switch configuration.memoryBoundsChecking {
+        case .software:
+            signalRegistration = nil
+        case .mprotect:
+            signalRegistration = nil
+            if !supportsGuardPages { configuration.memoryBoundsChecking = .software }
+        case .guardPages(let handling):
+            guard supportsGuardPages else { throw ProcessSignalRegistration.RegistrationError.unsupportedPlatform }
+            switch handling {
+            case .useRegistration(let registration):
+                try registration.acquire()
+                signalRegistration = registration
+            case .useHostHandler:
+                signalRegistration = nil
+            }
         }
 
         self.configuration = configuration
@@ -68,6 +92,10 @@ public final class Engine {
         self.crossInstanceReturnSlot = Instruction.returnCrossInstance(.init()).headSlot(
             threadingModel: configuration.threadingModel
         )
+    }
+
+    deinit {
+        signalRegistration?.release()
     }
 
     /// Migration aid for the old ``Runtime/instantiate(module:)``
@@ -153,11 +181,25 @@ public struct EngineConfiguration: Sendable {
     public var features: WasmFeatureSet
 
     /// Linear memory bounds checking strategy.
-    public enum MemoryBoundsChecking: Sendable {
+    public enum MemoryBoundsChecking: Sendable, Equatable {
         /// Request `mprotect` + signal based traps, but fall back to software checks if unavailable.
         case mprotect
         /// Always use software bounds checks.
         case software
+        /// Use guard pages with an explicit signal-handling policy.
+        /// Pass this through Engine.init(validating:interceptor:) to report setup errors.
+        case guardPages(signalHandling: SignalHandling)
+
+        public enum SignalHandling: Sendable, Equatable {
+            /// Use an existing WasmKit process registration.
+            case useRegistration(ProcessSignalRegistration)
+            /// The host calls Engine.tryHandleWasmMemoryFault from its signal handler.
+            case useHostHandler
+        }
+
+        var usesGuardPages: Bool {
+            self != .software
+        }
 
         static var canUseMprotectMemoryBoundsChecking: Bool {
             return WASMKIT_MPROTECT_BOUND_CHECKING == 1

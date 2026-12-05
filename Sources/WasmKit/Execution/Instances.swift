@@ -670,7 +670,7 @@ struct MemoryEntity: ~Copyable {
             }
 
             #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
-                if !isMemory64, engineConfiguration.memoryBoundsChecking == .mprotect {
+                if !isMemory64, engineConfiguration.memoryBoundsChecking.usesGuardPages {
                     let reservationSize = MprotectLinearMemory.wasm32ReservationSize(offsetGuardSize: engineConfiguration.memoryOffsetGuardSize)
                     do {
                         self = .mprotect(try MprotectLinearMemory(committedSize: initialBytes, reservationSize: reservationSize))

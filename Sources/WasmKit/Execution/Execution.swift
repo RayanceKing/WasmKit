@@ -574,22 +574,18 @@ extension Execution {
 
     /// A namespace for the "current memory" (Md and Ms) management.
     enum CurrentMemory {
-        /// Assigns the current memory to the given internal memory.
-        @inline(__always)
-        static func assign(md: inout Md, ms: inout Ms, memory: InternalMemory) {
-            memory.withValue { assign(md: &md, ms: &ms, memory: &$0) }
-        }
-
         /// Assigns the current memory to the given memory entity.
         @inline(__always)
-        static func assign(md: inout Md, ms: inout Ms, memory: inout MemoryEntity) {
+        static func assign(md: inout Md, ms: inout Ms, memory: inout MemoryEntity, updateTrapGuard: Bool = true) {
             md = memory.baseAddress
             // For shared memory this is the guard-page reservation, not the committed size,
             // so the software check never rejects a valid address that another thread just
             // grew into; the guard pages enforce the real bound. For non-shared memory it is
             // the committed size (the tight software bound).
             ms = UInt(bitPattern: memory.boundsCheckLimit)
-            wasmkit_trap_guard_set_current_memory(md, memory.trapGuardReservationSize)
+            if updateTrapGuard {
+                wasmkit_trap_guard_set_current_memory(md, memory.trapGuardReservationSize)
+            }
         }
 
         /// Assigns the current memory without moving the trap guard, for a memory
@@ -603,10 +599,10 @@ extension Execution {
 
         /// Assigns the current memory to nil.
         @inline(__always)
-        static func assignNil(md: inout Md, ms: inout Ms) {
+        static func assignNil(md: inout Md, ms: inout Ms, updateTrapGuard: Bool = true) {
             md = nil
             ms = 0
-            wasmkit_trap_guard_set_current_memory(md, 0)
+            if updateTrapGuard { wasmkit_trap_guard_set_current_memory(md, 0) }
         }
 
         /// Updates the current memory if the instance has changed.
@@ -623,12 +619,14 @@ extension Execution {
 
         /// Updates the current memory if the instance has the default memory instance.
         @inline(__always)
-        static func mayUpdateCurrentInstance(instance: InternalInstance, md: inout Md, ms: inout Ms) {
+        static func mayUpdateCurrentInstance(
+            instance: InternalInstance, md: inout Md, ms: inout Ms, updateTrapGuard: Bool = true
+        ) {
             guard let memory = instance.memories.first else {
-                assignNil(md: &md, ms: &ms)
+                assignNil(md: &md, ms: &ms, updateTrapGuard: updateTrapGuard)
                 return
             }
-            CurrentMemory.assign(md: &md, ms: &ms, memory: memory)
+            memory.withValue { assign(md: &md, ms: &ms, memory: &$0, updateTrapGuard: updateTrapGuard) }
         }
     }
 
@@ -658,7 +656,7 @@ extension Execution {
             function: handle,
             callerInstance: nil,
             arguments: .zero,
-            sp: sp, pc: pc, md: &md, ms: &ms
+            sp: sp, pc: pc, md: &md, ms: &ms, updateTrapGuard: false
         )
         do {
             switch self.store.value.engine.configuration.threadingModel {
@@ -679,9 +677,7 @@ extension Execution {
         var ms: Ms = 0
         // The memory may have grown, and moved, while the execution was suspended.
         if let instance = sp.currentInstance {
-            CurrentMemory.mayUpdateCurrentInstance(instance: instance, md: &md, ms: &ms)
-        } else {
-            CurrentMemory.assignNil(md: &md, ms: &ms)
+            CurrentMemory.mayUpdateCurrentInstance(instance: instance, md: &md, ms: &ms, updateTrapGuard: false)
         }
         do {
             switch self.store.value.engine.configuration.threadingModel {
@@ -713,7 +709,10 @@ extension Execution {
             var md = md
             var ms = ms
             #if !$Embedded
-                let shouldUseMprotectTrapGuards = store.value.engine.configuration.memoryBoundsChecking == .mprotect
+                let boundsChecking = store.value.engine.configuration.memoryBoundsChecking
+                if boundsChecking == .mprotect {
+                    try ProcessSignalRegistration.ensureImplicitInstallation()
+                }
                 let storeValue = store.value
             #endif
             while true {
@@ -723,7 +722,7 @@ extension Execution {
                     // operating system to take the signal, and bounds checking
                     // there is always the software kind, so this arm is dead.
                     #if !$Embedded
-                        if shouldUseMprotectTrapGuards {
+                        if boundsChecking.usesGuardPages {
                             let trapped: Bool = {
                                 let statePtr = UnsafeMutableRawPointer(execution)
                                 var context = WasmKitDirectThreadedTrapGuardContext(
@@ -734,7 +733,13 @@ extension Execution {
                                     ms: ms,
                                     state: statePtr
                                 )
-                                return wasmkit_trap_guard_run(wasmkit_direct_threaded_trap_guard_entry, &context)
+                                let reservationSize =
+                                    sp.currentInstance?.memories.first?.withValue {
+                                        $0.trapGuardReservationSize
+                                    } ?? 0
+                                return wasmkit_trap_guard_run(
+                                    wasmkit_direct_threaded_trap_guard_entry, &context, md, reservationSize
+                                )
                             }()
                             if trapped {
                                 var backtrace = Self.captureBacktrace(sp: sp, store: storeValue)
@@ -881,7 +886,7 @@ extension Execution {
         function: InternalFunction,
         callerInstance: InternalInstance?,
         arguments: VReg,
-        sp: Sp, pc: Pc, md: inout Md, ms: inout Ms
+        sp: Sp, pc: Pc, md: inout Md, ms: inout Ms, updateTrapGuard: Bool = true
     ) throws -> (Pc, Sp) {
         if function.isWasm {
             let callee = function.wasm
@@ -889,7 +894,7 @@ extension Execution {
             return try invokeWasmFunction(
                 function: callee, iseq: iseq, callerInstance: callerInstance,
                 sp: sp, newSp: sp.advanced(by: arguments).advanced(by: iseq.entryOffset),
-                pc: pc, md: &md, ms: &ms
+                pc: pc, md: &md, ms: &ms, updateTrapGuard: updateTrapGuard
             )
         } else {
             return try invokeHostFunction(
@@ -1084,7 +1089,7 @@ extension Execution {
         function: EntityHandle<WasmFunctionEntity>,
         iseq: InstructionSequence,
         callerInstance: InternalInstance?,
-        sp: Sp, newSp: Sp, pc: Pc, md: inout Md, ms: inout Ms
+        sp: Sp, newSp: Sp, pc: Pc, md: inout Md, ms: inout Ms, updateTrapGuard: Bool = true
     ) throws -> (Pc, Sp) {
         let calleeInstance = function.instance
         let switchesInstance = calleeInstance != callerInstance
@@ -1097,7 +1102,7 @@ extension Execution {
             needsMemoryRestoreOnReturn: switchesInstance
         )
         if switchesInstance {
-            Execution.CurrentMemory.mayUpdateCurrentInstance(instance: calleeInstance, md: &md, ms: &ms)
+            Execution.CurrentMemory.mayUpdateCurrentInstance(instance: calleeInstance, md: &md, ms: &ms, updateTrapGuard: updateTrapGuard)
         }
         return (iseq.baseAddress, newSp)
     }
@@ -1110,6 +1115,9 @@ extension Execution {
     private func invokeHostFunction(
         function: EntityHandle<HostFunctionEntity>, sp: Sp, parameterArea: Sp
     ) throws {
+        let guardToResume = wasmkit_trap_guard_suspend()
+        defer { wasmkit_trap_guard_resume(guardToResume) }
+
         let parameterTypes = function.parameterTypes
         let resultTypes = function.resultTypes
         let layout = function.layout
